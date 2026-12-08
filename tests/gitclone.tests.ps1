@@ -7,7 +7,7 @@ $env:PATH = "$scriptDir;$env:PATH"   # invoke as `gitclone`, exactly as from PAT
 $sandbox = Join-Path ([IO.Path]::GetTempPath()) "gitclone-test-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
 $failures = 0
 $checks = 0
-$expectedChecks = 50
+$expectedChecks = 60
 function Check([string]$what, [bool]$ok) {
     $script:checks++
     if ($ok) { Write-Host "PASS  $what" -ForegroundColor Green }
@@ -247,6 +247,66 @@ try {
     Check 'pull check, diverged (-Clone): one diverged line, no prompt, clone created' ((($out -split "`n" | Where-Object { $_ -match 'diverged' }).Count -eq 1) -and ($prompts.Count -eq 0) -and (Test-Path (Join-Path $parent 'Four75.name15')))
     Remove-Item Function:\Read-Host
     git -C $work branch --unset-upstream smw
+
+    function Registered([string]$folder) { @(git -C $work worktree list --porcelain) -contains "worktree $($folder -replace '\\', '/')" }
+    $global:prompts = @(); $global:answer = ''
+    function Read-Host([string]$Prompt) { $global:prompts += $Prompt; $global:answer }
+
+    # 20. the worktree's folder was deleted by hand (not with -Remove), so git still lists it and counts its
+    #     branch as checked out: gitclone <same name> unregisters it and carries on
+    Set-Location $work
+    gitclone name16 *> $null
+    $t16 = Join-Path $parent 'Four75.name16'
+    Set-Location $work
+    Remove-Item -Recurse -Force $t16
+    Check 'deleted folder: git still lists the worktree (precondition)' (Registered $t16)
+    $out = gitclone name16 -ErrorVariable err -ErrorAction SilentlyContinue *>&1 | Out-String
+    Check 'deleted folder, merged branch: no error, no prompt, says it dropped the stale registration' (($err.Count -eq 0) -and ($prompts.Count -eq 0) -and ($out -match 'no longer exists'))
+    Check 'deleted folder, merged branch: worktree recreated on name16 at latest origin/master, cd into it' ((Test-Path $t16) -and ((git -C $t16 branch --show-current) -eq 'name16') -and ((git -C $t16 rev-parse HEAD) -eq (git -C $seed rev-parse HEAD)) -and ((Get-Location).Path -eq $t16))
+
+    # 20b. same, but the branch holds a commit that is not merged: the stale registration still goes, the branch needs a yes
+    Set-Content (Join-Path $t16 'g.txt') 'g'
+    GitQ -C $t16 add .
+    GitQ -C $t16 commit -m g
+    $old16 = git -C $t16 rev-parse HEAD
+    Set-Location $work
+    Remove-Item -Recurse -Force $t16
+    $global:prompts = @(); $global:answer = ''
+    gitclone name16 -ErrorVariable err -ErrorAction SilentlyContinue *> $null
+    Check 'deleted folder, unmerged branch, answer N: asked [y/N] once, no error' (($err.Count -eq 0) -and ($prompts.Count -eq 1) -and ($prompts[0] -match 'name16') -and ($prompts[0] -match '\[y/N\]'))
+    Check 'deleted folder, unmerged branch, answer N: unregistered, branch kept, nothing created' ((-not (Registered $t16)) -and ((git -C $work rev-parse name16) -eq $old16) -and (-not (Test-Path $t16)))
+    $global:answer = 'y'
+    gitclone name16 *> $null
+    Check 'deleted folder, unmerged branch, answer y: fresh worktree without the old commit' ((Test-Path $t16) -and (-not (Test-Path (Join-Path $t16 'g.txt'))) -and ((Get-Location).Path -eq $t16))
+
+    # 20c. a branch checked out in a worktree whose folder still exists is refused as before
+    Set-Location $work
+    $live = Join-Path $parent 'elsewhere'
+    GitQ -C $work worktree add -b name17 $live
+    $global:prompts = @()
+    gitclone name17 -ErrorVariable err -ErrorAction SilentlyContinue *> $null
+    Check 'branch checked out in a live worktree: refused, nothing touched' (($err.Count -gt 0) -and ("$err" -match 'already checked out') -and ($prompts.Count -eq 0) -and (Registered $live) -and (-not (Test-Path (Join-Path $parent 'Four75.name17'))))
+
+    # 21. -Remove of a worktree whose folder was deleted by hand: unregisters it and treats the branch as usual
+    Set-Location $work
+    gitclone name18 *> $null
+    $t18 = Join-Path $parent 'Four75.name18'
+    Set-Location $work
+    Remove-Item -Recurse -Force $t18
+    gitclone -Remove Four75.name18 -ErrorVariable err -ErrorAction SilentlyContinue *> $null
+    Check '-Remove deleted folder, merged branch: no error, unregistered, branch deleted' (($err.Count -eq 0) -and (-not (Registered $t18)) -and ((Branches) -notcontains 'name18'))
+    gitclone name19 *> $null
+    $t19 = Join-Path $parent 'Four75.name19'
+    Set-Content (Join-Path $t19 'h.txt') 'h'
+    GitQ -C $t19 add .
+    GitQ -C $t19 commit -m h
+    Set-Location $work
+    Remove-Item -Recurse -Force $t19
+    gitclone -Remove $t19 -WarningVariable warn -ErrorVariable err -ErrorAction SilentlyContinue *> $null
+    Check '-Remove deleted folder, unmerged branch: unregistered, branch kept with warning' (($err.Count -eq 0) -and (-not (Registered $t19)) -and ((Branches) -contains 'name19') -and ("$warn" -match '\b[0-9a-f]{7,} h\b'))
+    gitclone -Remove Four75.nosuch -ErrorVariable err -ErrorAction SilentlyContinue *> $null
+    Check '-Remove unknown folder: still "not found"' (($err.Count -gt 0) -and ("$err" -match 'not found'))
+    Remove-Item Function:\Read-Host
 }
 finally {
     Set-Location ([IO.Path]::GetTempPath())
