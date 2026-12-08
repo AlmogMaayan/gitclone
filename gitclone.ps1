@@ -78,7 +78,7 @@ param(
 )
 
 # Bump on every change to this script (semver: fix -> patch, new behaviour -> minor, breaking -> major).
-$GitcloneVersion = '1.5.0'
+$GitcloneVersion = '1.5.1'
 
 if ($Help) { Get-Help $PSCommandPath -Detailed; return }
 if ($Version) { "gitclone $GitcloneVersion"; return }
@@ -153,7 +153,7 @@ function Remove-WorktreeBranch([string]$Repo, [string]$Branch, [bool]$Force) {
     if ($base -match '^([^/]+)/(.+)$') { git -C $Repo fetch --quiet $Matches[1] $Matches[2] 2>$null }   # best effort: judge against an up-to-date base
     if (Test-MergedInto $Repo $Branch $base) {
         git -C $Repo branch -D $Branch 2>$null
-        Write-Host "Deleted branch $Branch (merged into $base)" -ForegroundColor Green
+        Write-Host "Deleted branch $Branch (nothing in it that isn't already in $base)" -ForegroundColor Green
     } else {
         $unmerged = @(git -C $Repo log --oneline "$base..$Branch" 2>$null)
         Write-Warning ("Kept branch '$Branch': it has commits not in ${base}:`n  " + ($unmerged -join "`n  ") + "`nDelete it with: git branch -D $Branch")
@@ -297,7 +297,7 @@ if ($Clone) {
             $staleBase = Get-BaseRef $root $Name
             if ($staleBase -match '^([^/]+)/(.+)$') { git -C $root fetch --quiet $Matches[1] $Matches[2] 2>$null }
             $nothingToLose = Test-MergedInto $root $Name $staleBase
-            if ($nothingToLose) { Write-Host "Branch '$Name' is merged into $staleBase; starting it fresh." -ForegroundColor Yellow }
+            if ($nothingToLose) { Write-Host "Old branch '$Name' has nothing that isn't already in $staleBase (merged, or no commits of its own); deleting it and starting fresh." -ForegroundColor Yellow }
         }
         if (-not $nothingToLose) {
             $answer = Read-Host "Branch '$Name' already exists. Delete it and create a new one from origin/$Base? [y/N]"
