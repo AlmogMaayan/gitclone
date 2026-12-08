@@ -25,6 +25,11 @@
     Either way it refuses when there are uncommitted or untracked changes (and, for a clone,
     unpushed commits or stashes) unless -Force is given.
 
+    If a worktree's folder was deleted by hand instead of with -Remove, git still lists the worktree
+    and counts its branch as checked out. gitclone <Name> for that branch, or gitclone -Remove <folder>
+    run from inside the repo, unregisters the leftover and then treats the branch as -Remove does
+    (deleted when merged; when unmerged, -Remove keeps it and gitclone <Name> asks the usual [y/N]).
+
 .PARAMETER Name
     Suffix of the new folder; also the new branch name in worktree mode.
 
@@ -73,7 +78,7 @@ param(
 )
 
 # Bump on every change to this script (semver: fix -> patch, new behaviour -> minor, breaking -> major).
-$GitcloneVersion = '1.4.0'
+$GitcloneVersion = '1.5.0'
 
 if ($Help) { Get-Help $PSCommandPath -Detailed; return }
 if ($Version) { "gitclone $GitcloneVersion"; return }
@@ -86,6 +91,32 @@ function Get-RepoRoot([string]$Path) {
 function Get-Worktrees([string]$Path) {
     @(git -C $Path worktree list --porcelain | Where-Object { $_ -like 'worktree *' } |
         ForEach-Object { [IO.Path]::GetFullPath($_.Substring(9)).TrimEnd('\') })
+}
+
+# The registered worktrees as objects: Path (as Get-Worktrees gives it) and Branch (short name; $null when detached).
+function Get-WorktreeInfo([string]$Path) {
+    # Collected first and emitted at the end: a pipeline would otherwise read an entry before its branch line is parsed.
+    $all = @()
+    foreach ($line in @(git -C $Path worktree list --porcelain)) {
+        if ($line -like 'worktree *') {
+            $all += [pscustomobject]@{ Path = [IO.Path]::GetFullPath($line.Substring(9)).TrimEnd('\'); Branch = $null }
+        } elseif ($all.Count -and $line -like 'branch refs/heads/*') { $all[-1].Branch = $line.Substring(18) }
+    }
+    $all
+}
+
+# Unregisters a worktree whose folder is already gone (deleted by hand instead of with -Remove). Until then git
+# keeps listing it and counts its branch as checked out. Nothing is lost: uncommitted work lived only in the folder.
+# `worktree remove` (not `prune`) so only this one goes, and a locked worktree (e.g. on an unplugged drive) is refused.
+function Remove-StaleWorktree([string]$Repo, [string]$Path) {
+    $out = git -C $Repo worktree remove $Path 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        $out | ForEach-Object { Write-Host "$_" }
+        Write-Error "The folder of worktree '$Path' no longer exists, but git could not unregister it; see output above."
+        return $false
+    }
+    Write-Host "Worktree folder '$Path' no longer exists; removed its stale registration." -ForegroundColor Yellow
+    $true
 }
 
 # The ref a branch is measured against: its upstream, else origin's default branch, else origin/master.
@@ -110,8 +141,28 @@ function Test-MergedInto([string]$Path, [string]$Branch, [string]$Base) {
     return ($LASTEXITCODE -eq 0) -and ($cherry.Count -eq 1) -and ($cherry[0] -like '-*')
 }
 
+# Once a worktree is gone: deletes its branch when that loses nothing (merged into its base, or -Force),
+# otherwise keeps it and lists the commits that are not merged.
+function Remove-WorktreeBranch([string]$Repo, [string]$Branch, [bool]$Force) {
+    if ($Force) {
+        git -C $Repo branch -D $Branch 2>$null
+        Write-Host "Deleted branch $Branch" -ForegroundColor Green
+        return
+    }
+    $base = Get-BaseRef $Repo $Branch
+    if ($base -match '^([^/]+)/(.+)$') { git -C $Repo fetch --quiet $Matches[1] $Matches[2] 2>$null }   # best effort: judge against an up-to-date base
+    if (Test-MergedInto $Repo $Branch $base) {
+        git -C $Repo branch -D $Branch 2>$null
+        Write-Host "Deleted branch $Branch (merged into $base)" -ForegroundColor Green
+    } else {
+        $unmerged = @(git -C $Repo log --oneline "$base..$Branch" 2>$null)
+        Write-Warning ("Kept branch '$Branch': it has commits not in ${base}:`n  " + ($unmerged -join "`n  ") + "`nDelete it with: git branch -D $Branch")
+    }
+}
+
 if ($PSCmdlet.ParameterSetName -eq 'Remove') {
     $target = $null
+    $here = $null
     if (Test-Path -LiteralPath $Remove -PathType Container) {
         $target = (Resolve-Path -LiteralPath $Remove).ProviderPath
     } else {
@@ -121,7 +172,21 @@ if ($PSCmdlet.ParameterSetName -eq 'Remove') {
             if (Test-Path -LiteralPath $sibling -PathType Container) { $target = (Resolve-Path -LiteralPath $sibling).ProviderPath }
         }
     }
-    if (-not $target) { Write-Error "Folder '$Remove' not found."; return }
+    if (-not $target) {
+        # No such folder. It may be a worktree of this repo whose folder was deleted by hand: finish that removal.
+        $stale = $null
+        if ($here) {
+            $candidates = @($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Remove))
+            if (-not [IO.Path]::IsPathRooted($Remove)) { $candidates += Join-Path (Split-Path $here -Parent) $Remove }
+            $candidates = @($candidates | ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd('\') })
+            $stale = Get-WorktreeInfo $here | Where-Object { $candidates -contains $_.Path } | Select-Object -First 1
+        }
+        if (-not $stale) { Write-Error "Folder '$Remove' not found."; return }
+        if (-not $PSCmdlet.ShouldProcess($stale.Path, 'Remove')) { return }
+        if (-not (Remove-StaleWorktree $here $stale.Path)) { return }
+        if ($stale.Branch) { Remove-WorktreeBranch $here $stale.Branch $Force }
+        return
+    }
     $target = $target.TrimEnd('\')
 
     if ((Get-RepoRoot $target) -ne $target) { Write-Error "'$target' is not the top folder of a git repository."; return }
@@ -157,22 +222,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Remove') {
             if (Test-Path -LiteralPath $target) { Write-Error "Unregistered the worktree, but could not fully delete '$target' (a file may be in use)."; return }
         }
         Write-Host "Removed worktree $target" -ForegroundColor Green
-        if ($branch) {
-            if ($Force) {
-                git -C $main branch -D $branch 2>$null
-                Write-Host "Deleted branch $branch" -ForegroundColor Green
-            } else {
-                $base = Get-BaseRef $main $branch
-                if ($base -match '^([^/]+)/(.+)$') { git -C $main fetch --quiet $Matches[1] $Matches[2] 2>$null }   # best effort: judge against an up-to-date base
-                if (Test-MergedInto $main $branch $base) {
-                    git -C $main branch -D $branch 2>$null
-                    Write-Host "Deleted branch $branch (merged into $base)" -ForegroundColor Green
-                } else {
-                    $unmerged = @(git -C $main log --oneline "$base..$branch" 2>$null)
-                    Write-Warning ("Kept branch '$branch': it has commits not in ${base}:`n  " + ($unmerged -join "`n  ") + "`nDelete it with: git branch -D $branch")
-                }
-            }
-        }
+        if ($branch) { Remove-WorktreeBranch $main $branch $Force }
     } else {
         if (-not $Force) {
             $problems = @()
@@ -234,11 +284,25 @@ if ($Clone) {
     git -C $root rev-parse --verify --quiet "refs/heads/$Name" *> $null
     $branchExists = $LASTEXITCODE -eq 0
     if ($branchExists) {
-        $usedIn = git -C $root worktree list --porcelain | Select-String -Pattern "^branch refs/heads/$([regex]::Escape($Name))$" -Context 2, 0 |
-            ForEach-Object { ($_.Context.PreContext | Where-Object { $_ -like 'worktree *' } | Select-Object -Last 1) -replace '^worktree ', '' }
-        if ($usedIn) { Write-Error "Branch '$Name' is already checked out in '$usedIn'. Remove that worktree first (gitclone -Remove '$usedIn')."; return }
-        $answer = Read-Host "Branch '$Name' already exists. Delete it and create a new one from origin/$Base? [y/N]"
-        if ($answer -notmatch '^\s*y(es)?\s*$') { Write-Host "Kept branch '$Name'; nothing created." -ForegroundColor Yellow; return }
+        $usedIn = Get-WorktreeInfo $root | Where-Object { $_.Branch -eq $Name } | Select-Object -First 1
+        $nothingToLose = $false
+        if ($usedIn) {
+            if (Test-Path -LiteralPath $usedIn.Path) {
+                Write-Error "Branch '$Name' is already checked out in '$($usedIn.Path)'. Remove that worktree first (gitclone -Remove '$($usedIn.Path)')."
+                return
+            }
+            # That worktree's folder was deleted by hand, so only git's registration is left. Finish the removal
+            # the way -Remove would have: unregister it, and a branch that is merged into its base needs no question.
+            if (-not (Remove-StaleWorktree $root $usedIn.Path)) { return }
+            $staleBase = Get-BaseRef $root $Name
+            if ($staleBase -match '^([^/]+)/(.+)$') { git -C $root fetch --quiet $Matches[1] $Matches[2] 2>$null }
+            $nothingToLose = Test-MergedInto $root $Name $staleBase
+            if ($nothingToLose) { Write-Host "Branch '$Name' is merged into $staleBase; starting it fresh." -ForegroundColor Yellow }
+        }
+        if (-not $nothingToLose) {
+            $answer = Read-Host "Branch '$Name' already exists. Delete it and create a new one from origin/$Base? [y/N]"
+            if ($answer -notmatch '^\s*y(es)?\s*$') { Write-Host "Kept branch '$Name'; nothing created." -ForegroundColor Yellow; return }
+        }
     }
     git -C $root fetch origin $Base
     if ($LASTEXITCODE -ne 0) { Write-Error "Could not fetch '$Base' from origin."; return }
